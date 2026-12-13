@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { MuseInvalidConfigError } from "../errors.js";
 
 /**
@@ -90,7 +92,91 @@ export type ServeHelpRunner = (museBin: string) => ServeHelpResult | Promise<Ser
 
 function defaultServeHelpRunner(museBin: string): ServeHelpResult {
   const result = spawnSync(museBin, ["serve", "--help"], { encoding: "utf8", timeout: 15_000, env: museChildEnv(process.env) });
+  // A spawn failure is not "the CLI lacks the flag": throw so the caller
+  // reports that the probe did not run. Previously (notably Node.js on
+  // Windows, which cannot execute .cmd shims without shell:true) the empty
+  // stdout fell through to a misleading missing-flag error (#60).
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`"serve --help" exited with status ${String(result.status)} (signal ${String(result.signal)})`);
+  }
   return { stdout: typeof result.stdout === "string" ? result.stdout : "" };
+}
+
+/** Injectable seams for `resolveMuseBin`; the defaults touch the real platform. */
+export interface MuseBinResolutionDeps {
+  platform?: NodeJS.Platform | string;
+  pathEnv?: string;
+  exists?: (path: string) => boolean;
+  readText?: (path: string) => string;
+}
+
+const MUSE_VERSION_PATTERN = /(\d+\.\d+\.\d+(?:-R[\d.]+)?)/;
+
+function versionedExeFor(dir: string, exists: (path: string) => boolean, readText: (path: string) => string): string | undefined {
+  let text: string;
+  try {
+    text = readText(join(dir, ".muse-version"));
+  } catch {
+    return undefined;
+  }
+  const match = MUSE_VERSION_PATTERN.exec(text);
+  if (!match) return undefined;
+  const candidate = join(dir, `muse-bin-${match[1]}.exe`);
+  return exists(candidate) ? candidate : undefined;
+}
+
+function siblingExeFor(dir: string, base: string, exists: (path: string) => boolean, readText: (path: string) => string): string | undefined {
+  const sameBase = join(dir, `${base}.exe`);
+  if (exists(sameBase)) return sameBase;
+  return versionedExeFor(dir, exists, readText);
+}
+
+function baseName(path: string): string {
+  return path.replace(/\\/g, "/").split("/").pop() ?? path;
+}
+
+/**
+ * Resolve the Windows PE executable for a `museBin` value (#60). The
+ * official Muse installer puts only a `muse.cmd` batch shim on PATH, and
+ * Node.js on Windows cannot spawn `.cmd`/`.bat` shims without `shell: true`
+ * (Bun can, which is why the standalone CLI works). Resolving once to the
+ * real `.exe` fixes every spawn site at once — the help probe here, the
+ * transcription child, and the SDK's `MuseServeChild.spawn` — without
+ * requiring `shell: true` anywhere.
+ *
+ * Lookup order per directory: same-basename `.exe`, then
+ * `muse-bin-<version>.exe` with `<version>` from the sibling
+ * `.muse-version` file. Anything unresolvable returns the input unchanged
+ * (the spawn then fails with the surfaced probe error above). Off Windows
+ * the input is returned untouched.
+ */
+export function resolveMuseBin(museBin: string, deps: MuseBinResolutionDeps = {}): string {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== "win32") return museBin;
+  const exists = deps.exists ?? existsSync;
+  const readText = deps.readText ?? ((path) => readFileSync(path, "utf8"));
+  const lower = museBin.toLowerCase();
+  if (lower.endsWith(".exe")) return museBin;
+  const hasDir = museBin.includes("/") || museBin.includes("\\");
+  if (hasDir) {
+    if (!lower.endsWith(".cmd") && !lower.endsWith(".bat")) return museBin;
+    const dir = dirname(museBin);
+    const base = baseName(museBin).replace(/\.(cmd|bat)$/i, "");
+    return siblingExeFor(dir, base, exists, readText) ?? museBin;
+  }
+  const pathEnv = deps.pathEnv ?? process.env.PATH ?? "";
+  const base = baseName(museBin).replace(/\.(cmd|bat)$/i, "");
+  for (const dir of pathEnv.split(";")) {
+    if (!dir) continue;
+    const direct = join(dir, `${base}.exe`);
+    if (exists(direct)) return direct;
+    if (lower.endsWith(".cmd") || lower.endsWith(".bat") || !museBin.includes(".")) {
+      const viaShim = siblingExeFor(dir, base, exists, readText);
+      if (viaShim) return viaShim;
+    }
+  }
+  return museBin;
 }
 
 /**

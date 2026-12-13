@@ -23,6 +23,7 @@ import {
   baseServeArgs,
   paygBillingNotice,
   resolveContributorMode,
+  resolveMuseBin,
   type ContributorMode,
   type ServeHelpRunner,
 } from "./msp/contributor.js";
@@ -114,8 +115,12 @@ export async function createProviderPlugin(
   const contributorMode = resolveContributorMode(
     ctx.options?.[CONTRIBUTOR_MODE_OPTION] ?? process.env[CONTRIBUTOR_MODE_ENV],
   );
-  const museBin = dependencies.museBin;
-  await assertContributorFlagSupported(museBin ?? "muse", dependencies.serveHelpRunner);
+  // Windows shim resolution (#60): resolve once to the real PE executable so
+  // the help probe, serve hosts, and the transcriber all spawn the same
+  // binary (this also covers the SDK's internal spawn, which receives the
+  // resolved path via the session manager).
+  const museBin = resolveMuseBin(dependencies.museBin ?? "muse");
+  await assertContributorFlagSupported(museBin, dependencies.serveHelpRunner);
   // Tool backend (#37): an explicit plugin option wins, then the namespaced
   // env var, otherwise the vetted default ("muse"). Anything else fails
   // closed before any serve child starts. Process-wide: request.model
