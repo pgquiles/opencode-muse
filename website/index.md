@@ -30,7 +30,7 @@ Add the published package to your project-level `opencode.jsonc`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-muse@1.1.0"]
+  "plugins": ["opencode-muse@1.2.0"]
 }
 ```
 
